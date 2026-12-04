@@ -88,8 +88,28 @@ on:
         required: false
         type: boolean
         default: false
+      use_rekernel_x:
+        description: "启用 ReKernel-X 内核事件桥（与 Re-Kernel 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_adios:
+        description: "集成 ADIOS I/O 调度器并设为默认 MQ 调度器（仅 6.6/6.12/6.18）"
+        required: false
+        type: boolean
+        default: false
       use_nomount:
         description: "启用 NoMount 挂载元模块（需自行刷入配套模块）"
+        required: false
+        type: boolean
+        default: false
+      use_nomount_suite:
+        description: "集成 NoMount-Suite（Prism 引擎）并生成中文 WebUI 配套模块 00_ 包（与 use_nomount 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_lz4kds:
+        description: "集成 LZ4KD + SDDC（lz4kds）zram 压缩栈（仅 android15-6.6 / 4KiB 页；与 use_zram 互斥）"
         required: false
         type: boolean
         default: false
@@ -138,7 +158,26 @@ on:
         required: false
         type: boolean
         default: false
+      use_rekernel_x:
+        description: "启用 ReKernel-X 内核事件桥（与 Re-Kernel 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_adios:
+        description: "集成 ADIOS I/O 调度器并设为默认 MQ 调度器（仅 6.6/6.12/6.18）"
+        required: false
+        type: boolean
+        default: false
       use_nomount:
+        required: false
+        type: boolean
+        default: false
+      use_nomount_suite:
+        required: false
+        type: boolean
+        default: false
+      use_lz4kds:
+        description: "集成 LZ4KD + SDDC（lz4kds）zram 压缩栈（仅 android15-6.6 / 4KiB 页；与 use_zram 互斥）"
         required: false
         type: boolean
         default: false
@@ -260,7 +299,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm || false }}
       use_rekernel: ${{ inputs.use_rekernel || false }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount || false }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       supp_op: false
       enable_susfs: ${{ inputs.ksu_mode != '禁用SUSFS' && inputs.ksu_mode != '禁用KSU' }}
@@ -284,6 +327,8 @@ jobs:
       use_bbg: ${{ inputs.use_bbg }}
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_kpm: ${{ inputs.use_kpm }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       skip_incompatible: ${{ inputs.skip_incompatible || false }}

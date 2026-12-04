@@ -110,8 +110,27 @@ on:
         description: "启用 Re-Kernel 驱动"
         type: boolean
         default: false
+      use_rekernel_x:
+        description: "启用 ReKernel-X 内核事件桥（与 Re-Kernel 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_adios:
+        description: "集成 ADIOS I/O 调度器并设为默认 MQ 调度器（仅 6.6/6.12/6.18）"
+        required: false
+        type: boolean
+        default: false
       use_nomount:
         description: "启用 NoMount 挂载元模块（需自行刷入配套模块）"
+        type: boolean
+        default: false
+      use_nomount_suite:
+        description: "集成 NoMount-Suite（Prism 引擎）并生成中文 WebUI 配套模块（与 use_nomount 互斥）"
+        type: boolean
+        default: false
+      use_lz4kds:
+        description: "集成 LZ4KD + SDDC（lz4kds）zram 压缩栈（仅 android15-6.6 / 4KiB 页；与 use_zram 互斥）"
+        required: false
         type: boolean
         default: false
       cve_2026_43499_patch:
@@ -178,6 +197,8 @@ jobs:
       use_bbg: ${{ inputs.use_bbg }}
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_kpm: ${{ inputs.use_kpm }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       skip_incompatible: ${{ inputs.skip_incompatible || false }}
@@ -207,7 +228,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -236,7 +261,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -265,7 +294,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -294,7 +327,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -323,7 +360,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -352,7 +393,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -380,7 +425,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -408,7 +457,11 @@ jobs:
       use_net_enhance: ${{ inputs.use_net_enhance }}
       use_kpm: ${{ inputs.use_kpm }}
       use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
       use_nomount: ${{ inputs.use_nomount }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ startsWith(inputs.droidspaces, '678') && '678' || startsWith(inputs.droidspaces, '123') && '123' || startsWith(inputs.droidspaces, '345') && '345' || 'off' }}
@@ -595,6 +648,8 @@ jobs:
           echo "LZ4_STATUS=${{ inputs.use_zram && '开启' || '未开启' }}" >> $GITHUB_ENV
           echo "BBG_STATUS=${{ inputs.use_bbg && '开启' || '未开启' }}" >> $GITHUB_ENV
           echo "REKERNEL_STATUS=${{ inputs.use_rekernel && '开启' || '未开启' }}" >> $GITHUB_ENV
+          echo "REKERNEL_X_STATUS=${{ inputs.use_rekernel_x && '开启' || '未开启' }}" >> $GITHUB_ENV
+          echo "ADIOS_STATUS=${{ inputs.use_adios && '开启' || '未开启' }}" >> $GITHUB_ENV
           echo "KPM_STATUS=${{ inputs.use_kpm && '开启（未修补）' || '未开启' }}" >> $GITHUB_ENV
 
           # Droidspaces 容器支持（含 NTSync）
@@ -951,6 +1006,8 @@ jobs:
           | BBG 基带保护 | $BBG_STATUS |
           | 网络增强 (BBRv3 / IPSet / Qdisc / CIFS) | $NET_ENHANCE_STATUS |
           | Re-Kernel 驱动 | $REKERNEL_STATUS |
+          | ReKernel-X 事件桥 | $REKERNEL_X_STATUS |
+          | ADIOS I/O 调度器 | $ADIOS_STATUS |
           | KPM | $KPM_STATUS |
           | Droidspaces 容器支持 | $DROIDSPACES_STATUS |
 

@@ -1,0 +1,387 @@
+# ========================================
+# GKI 内核构建 - 精确版本
+# ========================================
+# 与按 Android/内核版本分组的工作流（kernel-a15-6-6.yml 等）不同，
+# 本工作流一次只构建**一个精确内核版本**，适合：
+#   1. 只想刷某个特定子版本（例如 6.6.143），不想跑整月矩阵；
+#   2. 数据表里还没有的新版本（填 os_patch_level 后可直接指定）；
+#   3. 复现或回退到某个具体内核版本。
+#
+# 版本与安全补丁级别的对应关系来自 data/<android>/<kernel>.json，
+# os_patch_level 留空时自动按该内核版本对应的最新 ASB 月份解析。
+# ========================================
+
+name: 内核构建 - 精确版本
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      # ==================== 精确版本 ====================
+      target:
+        description: "目标组合 (Android - 内核版本)"
+        required: true
+        type: choice
+        options:
+          - "android12-5.10"
+          - "android13-5.10"
+          - "android13-5.15"
+          - "android14-5.15"
+          - "android14-6.1"
+          - "android15-6.6"
+          - "android16-6.12"
+          - "android17-6.18"
+        default: "android15-6.6"
+      exact_version:
+        description: "精确内核版本：6.6.143 或 143；LTS 写 6.6.144 或 lts；也可写成 6.6.143 (2026-10)"
+        required: true
+        type: string
+      os_patch_level:
+        description: "安全补丁级别 (YYYY-MM，留空=按数据表自动匹配；数据表没有的版本必须填写)"
+        required: false
+        type: string
+        default: ""
+
+      # ==================== 基础配置 ====================
+      kernelsu_variant:
+        description: "KernelSU 变体"
+        required: true
+        type: choice
+        options:
+          - FinaSU
+        default: FinaSU
+      build_channel:
+        description: "构建管理器通道"
+        required: false
+        type: choice
+        options:
+          - "正式 (Release)"
+          - "最新 (HEAD)"
+        default: "正式 (Release)"
+      version:
+        description: "自定义内核版本名"
+        required: false
+        type: string
+      build_time:
+        description: "自定义构建时间 (留空=自动获取当前北京时间)"
+        required: false
+        type: string
+        default: ""
+      artifact_upload_mode:
+        description: "构建产物上传模式"
+        required: true
+        type: choice
+        options:
+          - "仅上传 AnyKernel3.zip"
+          - "上传全部"
+        default: "仅上传 AnyKernel3.zip"
+
+      # ==================== 功能开关 ====================
+      ksu_mode:
+        description: "KernelSU / SUSFS 模式"
+        required: true
+        type: choice
+        options:
+          - "关闭"
+          - "禁用SUSFS"
+          - "禁用KSU"
+        default: "关闭"
+      use_zram:
+        description: "启用 ZRAM 压缩算法"
+        required: true
+        type: boolean
+        default: false
+      use_bbg:
+        description: "启用 BBG 基带保护"
+        required: true
+        type: boolean
+        default: false
+      use_net_enhance:
+        description: "启用 网络增强 (BBRv3 + IPSet + Qdisc + CIFS)"
+        required: true
+        type: boolean
+        default: false
+      use_kpm:
+        description: "KPM 功能（仅 SukiSU-Nova 支持，开启未修补）"
+        required: false
+        type: boolean
+        default: false
+      use_rekernel:
+        description: "启用 Re-Kernel 驱动"
+        required: false
+        type: boolean
+        default: false
+      use_rekernel_x:
+        description: "启用 ReKernel-X 内核事件桥（与 Re-Kernel 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_adios:
+        description: "集成 ADIOS I/O 调度器并设为默认 MQ 调度器（仅 6.6/6.12/6.18）"
+        required: false
+        type: boolean
+        default: false
+      use_nomount:
+        description: "启用 NoMount 挂载元模块（需自行刷入配套模块）"
+        required: false
+        type: boolean
+        default: false
+      use_nomount_suite:
+        description: "集成 NoMount-Suite（Prism 引擎）并生成中文 WebUI 配套模块 00_ 包（与 use_nomount 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_lz4kds:
+        description: "集成 LZ4KD + SDDC（lz4kds）zram 压缩栈（仅 android15-6.6 / 4KiB 页；与 use_zram 互斥）"
+        required: false
+        type: boolean
+        default: false
+      cve_2026_43499_patch:
+        description: "应用 CVE-2026-43499 rtmutex 修复链"
+        required: false
+        type: boolean
+        default: false
+      supp_op:
+        description: "启用 一加 骁龙8 Elite/Gen5 支持"
+        required: false
+        type: boolean
+        default: false
+      droidspaces:
+        description: "Droidspaces 容器支持"
+        required: false
+        type: choice
+        options:
+          - "off"
+          - "678"
+          - "123"
+          - "345"
+        default: "off"
+      droidspaces_ntsync:
+        description: "启用 Droidspaces 容器 NTSync 支持（需启用 Droidspaces）"
+        required: false
+        type: boolean
+        default: false
+      skip_incompatible:
+        description: "功能不兼容或无法使用时自动跳过该功能（不中断构建）"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  # 解析精确版本 → (android_version, kernel_version, sub_level, os_patch_level)
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      android_version: ${{ steps.resolve.outputs.android_version }}
+      kernel_version: ${{ steps.resolve.outputs.kernel_version }}
+      kernel_full: ${{ steps.resolve.outputs.kernel_full }}
+      sub_level: ${{ steps.resolve.outputs.sub_level }}
+      display_sub: ${{ steps.resolve.outputs.display_sub }}
+      os_patch_level: ${{ steps.resolve.outputs.os_patch_level }}
+    steps:
+      - name: 检出版本数据
+        uses: actions/checkout@v7
+
+      - name: 解析精确版本
+        id: resolve
+        env:
+          TARGET: ${{ inputs.target }}
+          EXACT: ${{ inputs.exact_version }}
+          OS_PATCH: ${{ inputs.os_patch_level }}
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          target = os.environ.get("TARGET", "").strip()
+          raw = os.environ.get("EXACT", "").strip()
+          patch_input = os.environ.get("OS_PATCH", "").strip()
+
+          PAIRS = [
+              ("android12", "5.10"),
+              ("android13", "5.10"),
+              ("android13", "5.15"),
+              ("android14", "5.15"),
+              ("android14", "6.1"),
+              ("android15", "6.6"),
+              ("android16", "6.12"),
+              ("android17", "6.18"),
+          ]
+
+          def die(msg):
+              print("::error::%s" % msg)
+              sys.exit(1)
+
+          android = kernel = ""
+          for a, k in PAIRS:
+              if target in (f"{a}-{k}", f"{a}/{k}", f"{a} {k}"):
+                  android, kernel = a, k
+                  break
+          if not android:
+              die("无法识别的目标组合 %r，可选：%s"
+                  % (target, ", ".join(f"{a}-{k}" for a, k in PAIRS)))
+
+          data_path = Path("data") / android / ("%s.json" % kernel)
+          if not data_path.is_file():
+              die("缺少版本数据文件 %s" % data_path)
+          data = json.loads(data_path.read_text(encoding="utf-8"))
+          entries = data["entries"]
+          lts_full = data["lts"]
+          lts_sub = lts_full.rsplit(".", 1)[-1]
+
+          if not raw:
+              die("exact_version 不能为空，示例：%s.143 / 143 / lts" % kernel)
+
+          # 允许 "6.6.143 (2026-10)" 这种把 ASB 月份写在括号里的形式
+          m = re.match(r"^(.*?)\s*[(（]\s*([0-9]{4}-[0-9]{2})\s*[)）]$", raw)
+          inline_patch = ""
+          if m:
+              raw = m.group(1).strip()
+              inline_patch = m.group(2)
+
+          patch = patch_input or inline_patch
+          if patch and not re.fullmatch(r"[0-9]{4}-[0-9]{2}", patch):
+              die("安全补丁级别格式应为 YYYY-MM，当前为 %r" % patch)
+
+          token = raw.lower()
+          is_lts = token == "lts" or raw == lts_full
+          if re.fullmatch(r"[0-9]+", raw) and ("%s.%s" % (kernel, raw)) == lts_full:
+              is_lts = True
+
+          if is_lts:
+              if patch:
+                  print("::warning::LTS 构建固定在 lts 分支，忽略安全补丁级别 %s" % patch)
+              kernel_full = lts_full
+              sub_level = "X"
+              display_sub = lts_sub
+              patch = "lts"
+          else:
+              if re.fullmatch(r"[0-9]+", raw):
+                  sub_level = raw
+                  kernel_full = "%s.%s" % (kernel, raw)
+              elif re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", raw):
+                  kernel_full = raw
+                  if not kernel_full.startswith(kernel + "."):
+                      die("精确版本 %r 与目标内核 %s 不匹配" % (raw, kernel))
+                  sub_level = kernel_full.rsplit(".", 1)[-1]
+              else:
+                  die("无法解析的精确版本 %r，示例：%s.143 / 143 / lts" % (raw, kernel))
+              display_sub = sub_level
+
+              candidates = [e for e in entries if e["kernel"] == kernel_full]
+              dates = sorted({e["date"] for e in candidates})
+
+              if not candidates:
+                  if not patch:
+                      tail = "，".join("%s (%s)" % (e["kernel"], e["date"])
+                                      for e in entries[-6:])
+                      die("%s 的 %s 版本数据中没有 %s。最近的条目：%s。"
+                          "若上游确实有该版本，请填写 os_patch_level（YYYY-MM）强制构建。"
+                          % (android, kernel, kernel_full, tail))
+                  print("::warning::%s 不在 %s 的版本数据表中，按指定的 %s 直接构建"
+                        % (kernel_full, android, patch))
+              elif patch:
+                  if patch not in dates:
+                      print("::warning::数据表中 %s 对应的 ASB 月份为 %s，按指定的 %s 构建"
+                            % (kernel_full, "、".join(dates), patch))
+              else:
+                  if len(dates) > 1:
+                      print("::warning::%s 对应多个 ASB 月份（%s），取最新 %s"
+                            % (kernel_full, "、".join(dates), dates[-1]))
+                  patch = dates[-1]
+
+          summary = ("%s / %s / %s / 补丁级别 %s" % (android, kernel_full, sub_level, patch))
+          print("解析结果: " + summary)
+
+          out_path = os.environ.get("GITHUB_OUTPUT")
+          if out_path:
+              with open(out_path, "a", encoding="utf-8") as f:
+                  for key, value in (
+                      ("android_version", android),
+                      ("kernel_version", kernel),
+                      ("kernel_full", kernel_full),
+                      ("sub_level", sub_level),
+                      ("display_sub", display_sub),
+                      ("os_patch_level", patch),
+                  ):
+                      f.write("%s=%s\n" % (key, value))
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as f:
+                  f.write("| 项目 | 值 |\n|:--|:--|\n")
+                  f.write("| Android | %s |\n" % android)
+                  f.write("| 内核 | %s |\n" % kernel_full)
+                  f.write("| 子版本号 | %s |\n" % sub_level)
+                  f.write("| 安全补丁级别 | %s |\n" % patch)
+          PY
+
+  # 先拉取官方最新上传的 Manager 构建并输出其提交 SHA，供内核构建对齐
+  get-ksu-manager:
+    uses: ./.github/workflows/get-manager.yml
+    secrets: inherit
+    with:
+      kernelsu_variant: ${{ inputs.kernelsu_variant }}
+      build_channel: ${{ inputs.build_channel }}
+      ksu_mode: ${{ inputs.ksu_mode }}
+      use_nomount: ${{ inputs.use_nomount || false }}
+      use_zram: ${{ inputs.use_zram }}
+      use_bbg: ${{ inputs.use_bbg }}
+      use_net_enhance: ${{ inputs.use_net_enhance }}
+      use_rekernel: ${{ inputs.use_rekernel }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
+      use_kpm: ${{ inputs.use_kpm }}
+      cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
+      skip_incompatible: ${{ inputs.skip_incompatible || false }}
+      droidspaces: ${{ inputs.droidspaces || 'off' }}
+      droidspaces_ntsync: ${{ inputs.droidspaces_ntsync || false }}
+      artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
+      version: ${{ inputs.version || '' }}
+      build_time: ${{ inputs.build_time || '' }}
+
+  build-exact-kernel:
+    name: "${{ needs.resolve-version.outputs.kernel_full }}-${{ needs.resolve-version.outputs.android_version }}-${{ needs.resolve-version.outputs.os_patch_level }}"
+    needs: [resolve-version, get-ksu-manager]
+    # 版本解析失败时不构建；管理器拉取失败不阻塞内核构建（ksuCommit 为空则跟随 main HEAD）
+    if: ${{ !cancelled() && needs.resolve-version.result == 'success' }}
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      android_version: ${{ needs.resolve-version.outputs.android_version }}
+      kernel_version: ${{ needs.resolve-version.outputs.kernel_version }}
+      sub_level: ${{ needs.resolve-version.outputs.sub_level }}
+      display_sub: ${{ needs.resolve-version.outputs.display_sub }}
+      os_patch_level: ${{ needs.resolve-version.outputs.os_patch_level }}
+      revision: "r1"
+      ksu_variant: ${{ inputs.kernelsu_variant }}
+      build_channel: ${{ inputs.build_channel }}
+      ksu_commit: ${{ needs.get-ksu-manager.outputs.ksuCommit }}
+      ksu_cert_size: ${{ needs.get-ksu-manager.outputs.managerCertSize }}
+      ksu_cert_hash: ${{ needs.get-ksu-manager.outputs.managerCertHash }}
+      version: ${{ inputs.version || '' }}
+      build_time: ${{ inputs.build_time || '' }}
+      use_zram: ${{ inputs.use_zram }}
+      use_bbg: ${{ inputs.use_bbg }}
+      use_net_enhance: ${{ inputs.use_net_enhance }}
+      use_kpm: ${{ inputs.use_kpm || false }}
+      use_rekernel: ${{ inputs.use_rekernel || false }}
+      use_rekernel_x: ${{ inputs.use_rekernel_x || false }}
+      use_adios: ${{ inputs.use_adios || false }}
+      use_nomount: ${{ inputs.use_nomount || false }}
+      use_nomount_suite: ${{ inputs.use_nomount_suite || false }}
+      use_lz4kds: ${{ inputs.use_lz4kds || false }}
+      cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
+      supp_op: ${{ inputs.supp_op || false }}
+      enable_susfs: ${{ inputs.ksu_mode != '禁用SUSFS' && inputs.ksu_mode != '禁用KSU' }}
+      ksu_mode: ${{ inputs.ksu_mode }}
+      droidspaces: ${{ inputs.droidspaces || 'off' }}
+      droidspaces_ntsync: ${{ inputs.droidspaces_ntsync || false }}
+      artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
+      skip_incompatible: ${{ inputs.skip_incompatible || false }}

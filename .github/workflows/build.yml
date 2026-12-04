@@ -69,6 +69,11 @@ on:
         required: true
         type: boolean
         default: true
+      use_lz4kds:
+        description: "集成 LZ4KD + SDDC（lz4kds）zram 压缩栈（仅 android15-6.6 / 4KiB 页；与 use_zram 互斥）"
+        required: false
+        type: boolean
+        default: false
       use_bbg:
         required: true
         type: boolean
@@ -85,7 +90,22 @@ on:
         required: false
         type: boolean
         default: false
+      use_rekernel_x:
+        description: "启用 ReKernel-X 内核事件桥（与 Re-Kernel 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_adios:
+        description: "集成 ADIOS I/O 调度器并设为默认 MQ 调度器（仅 6.6/6.12/6.18）"
+        required: false
+        type: boolean
+        default: false
       use_nomount:
+        required: false
+        type: boolean
+        default: false
+      use_nomount_suite:
+        description: "集成 NoMount-Suite（Prism 引擎）并生成中文 WebUI 配套模块 00_ 包（与 use_nomount 互斥）"
         required: false
         type: boolean
         default: false
@@ -161,17 +181,27 @@ jobs:
           echo "构建时间      : ${{ inputs.build_time }}"
           echo "SUSFS 状态    : ${{ inputs.enable_susfs }}"
           echo "ZRAM 压缩     : ${{ inputs.use_zram }}"
+          echo "LZ4KD+SDDC    : ${{ inputs.use_lz4kds && '开启（lz4kds 默认压缩算法）' || '关闭' }}"
           echo "BBG 补丁      : ${{ inputs.use_bbg }}"
           echo "网络增强      : ${{ inputs.use_net_enhance }}"
           echo "KPM 功能      : ${{ inputs.use_kpm && '开启' || '关闭' }}"
           echo "NoMount 元模块: ${{ inputs.use_nomount && '开启' || '关闭' }}"
+          echo "NoMount-Suite : ${{ inputs.use_nomount_suite && '开启（Prism 引擎 + 中文 WebUI 模块）' || '关闭' }}"
           echo "Re-Kernel     : ${{ inputs.use_rekernel }}"
+          echo "ReKernel-X    : ${{ inputs.use_rekernel_x }}"
+          echo "ADIOS 调度器  : ${{ inputs.use_adios }}"
           echo "CVE-2026-43499: ${{ inputs.cve_2026_43499_patch }}"
           echo "Droidspaces   : ${{ inputs.droidspaces }}"
           echo "NTSync        : ${{ inputs.droidspaces_ntsync }}"
           echo "兼容跳过      : ${{ inputs.skip_incompatible }}"
           echo "产物上传模式  : ${{ inputs.artifact_upload_mode }}"
           echo "========================================"
+
+      - name: 校验功能开关冲突
+        if: inputs.use_rekernel && inputs.use_rekernel_x
+        run: |
+          echo "::error::Re-Kernel 与 ReKernel-X 不能同时启用，请只保留一个后重试"
+          exit 1
 
       - name: 清理磁盘空间
         uses: endersonmenezes/free-disk-space@v3
@@ -810,6 +840,110 @@ jobs:
         working-directory: ${{ env.KERNEL_ROOT }}
         run: bash "$GITHUB_WORKSPACE/scripts/sukisu_compat/apply.sh" KernelSU
 
+      - name: 检查 NoMount 开关互斥
+        if: inputs.use_nomount && inputs.use_nomount_suite
+        run: |
+          echo "::warning title=NoMount 开关冲突::use_nomount 与 use_nomount_suite 使用了互不兼容的引擎，二者只能开一个；本次仅保留 use_nomount，NoMount-Suite 集成与模块打包已跳过"
+          echo "NOMOUNT_SUITE_SKIPPED=true" >> "$GITHUB_ENV"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> ⏭️ **NoMount-Suite** 已跳过：与 use_nomount 互斥（两者引擎 ABI 不同，模块不能交叉搭配）" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 集成 NoMount-Suite 引擎 (Prism)
+        if: inputs.use_nomount_suite && env.NOMOUNT_SUITE_SKIPPED != 'true'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          NMS_REPO="https://github.com/bitterest/NoMount-Suite-ch"
+          NMS_DIR="/tmp/NoMount-Suite-ch"
+          echo "拉取 NoMount-Suite 源码..."
+          rm -rf "$NMS_DIR"
+          git clone --depth 1 "$NMS_REPO" "$NMS_DIR"
+
+          # 5.10-6.18 的 FIONREAD 钩子在 do_vfs_ioctl()，5.4 及更早在 file_ioctl()；
+          # hookless/README 说明:任一内核树上恰好只有一个变体能在 --fuzz=0 落下。
+          case "${{ inputs.kernel_version }}" in
+            5.10|5.15|6.1|6.6|6.12|6.18) SIZE_PATCH="nomount_fionread_do_vfs_ioctl.patch" ;;
+            *) SIZE_PATCH="nomount_fionread_file_ioctl.patch" ;;
+          esac
+
+          suite_fail() {
+            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
+              echo "::warning title=NoMount-Suite 已跳过::$1，已跳过 NoMount-Suite 集成与模块打包"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                echo "" >> "$GITHUB_STEP_SUMMARY"
+                echo "> ⏭️ **NoMount-Suite** 已自动跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              echo "NOMOUNT_SUITE_SKIPPED=true" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::error::$1"
+            exit 1
+          }
+
+          # 打印某个标记所属函数名(按花括号深度判断,只在函数体内认标记),
+          # 用来确认钩子没被 fuzzy 到别的函数里
+          nm_hook_fn() {
+            awk -v m="$2" '
+              {
+                if (depth == 0 && $0 ~ /^[A-Za-z_][A-Za-z0-9_ \t\*]*\(/) { fn = $0 }
+                if (depth > 0 && index($0, m) > 0) { print fn; exit }
+                o = gsub(/\{/, ""); c = gsub(/\}/, ""); depth += o - c
+              }
+            ' "$1"
+          }
+
+          # 先试 --fuzz=0（上游规定的正确档位），落不下再逐级降级并告警;
+          # 降级是否真的安全由后面的钩子归属断言兜底。
+          apply_patch() {
+            for fz in 0 1 3; do
+              if patch -p1 -F"$fz" --forward --dry-run < "$1" >/dev/null 2>&1; then
+                patch -p1 -F"$fz" --forward < "$1" >/dev/null
+                if [ "$fz" != 0 ]; then
+                  echo "::warning title=NoMount-Suite 补丁降级::$(basename "$1") 只能在 fuzz=$fz 落下，钩子位置将由断言校验"
+                fi
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          apply_patch "$NMS_DIR/hookless/patches/nomount_kernel_integration.patch" \
+            || suite_fail "内核集成补丁无法应用（fs/ 结构已被其他补丁改动）"
+          apply_patch "$NMS_DIR/hookless/patches/$SIZE_PATCH" \
+            || suite_fail "$SIZE_PATCH 无法应用"
+
+          SRC_DIR="$NMS_DIR/hookless/src"
+          [ -f "$SRC_DIR/nomount.c" ] || SRC_DIR="$NMS_DIR/src"
+          [ -f "$SRC_DIR/nomount.c" ] || suite_fail "找不到 Prism 引擎源码（hookless/src/nomount.c）"
+          [ -f "$SRC_DIR/nomount.h" ] || suite_fail "找不到 Prism 引擎头文件 nomount.h"
+          cp "$SRC_DIR/nomount.c" "$SRC_DIR/nomount.h" fs/
+          { [ -f fs/nomount.c ] && [ -f fs/nomount.h ]; } || suite_fail "引擎源码写入 fs/ 失败"
+          grep -q '^config NOMOUNT' fs/Kconfig || suite_fail "集成后 fs/Kconfig 未注册 config NOMOUNT"
+          grep -q 'NOMOUNT' fs/Makefile || suite_fail "集成后 fs/Makefile 未引用 NoMount 对象"
+
+          # hookless/README: 四个钩子必须各落在自己函数内(task_mmu 的 dev/ino hunk
+          # 一旦被 fuzzy 到 show_smap 之类同形代码,功能会静默错位)
+          check_hook() {
+            local got
+            got=$(nm_hook_fn "$1" "$2")
+            if ! printf '%s' "$got" | grep -q "$3"; then
+              suite_fail "$2 未落在 $3() 内（实际所在函数: ${got:-未找到}）"
+            fi
+          }
+          check_hook fs/proc/task_mmu.c vfs_map_meta_override show_map_vma
+          check_hook fs/xattr.c nm_inode_hidden_from_caller vfs_getxattr
+          check_hook fs/locks.c nm_lock_eof flock64_to_posix_lock
+          for m in nm_fionread_isize nm_fioqsize_bytes; do
+            got=$(nm_hook_fn fs/ioctl.c "$m")
+            if ! printf '%s' "$got" | grep -qE 'file_ioctl|do_vfs_ioctl'; then
+              suite_fail "$m 未落在 ioctl 的 case 处理器内（实际所在函数: ${got:-未找到}）"
+            fi
+          done
+
+          echo "NoMount-Suite 引擎集成完成: $(git -C "$NMS_DIR" rev-parse --short HEAD) / $SIZE_PATCH"
+
       - name: 应用 SUSFS 补丁
         if: inputs.enable_susfs && env.SUSFS_SKIPPED != 'true'
         working-directory: ${{ env.KERNEL_ROOT }}
@@ -882,6 +1016,21 @@ jobs:
             echo "已启用 CONFIG_NOMOUNT=y"
           else
             echo "CONFIG_NOMOUNT=y 已存在，跳过"
+          fi
+
+      - name: 启用 CONFIG_NOMOUNT（NoMount-Suite）
+        if: inputs.use_nomount_suite && env.NOMOUNT_SUITE_SKIPPED != 'true'
+        run: |
+          set -euo pipefail
+          # defconfig 备份在此之后写,所以配置只在这里追加,保证 .orig 干净
+          if grep -q '^CONFIG_NOMOUNT=y' "$DEFCONFIG"; then
+            echo "CONFIG_NOMOUNT=y 已存在，跳过"
+          elif grep -q '^# CONFIG_NOMOUNT is not set' "$DEFCONFIG"; then
+            sed -i 's/^# CONFIG_NOMOUNT is not set$/CONFIG_NOMOUNT=y/' "$DEFCONFIG"
+            echo "已就地启用 CONFIG_NOMOUNT=y"
+          else
+            echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
+            echo "已追加 CONFIG_NOMOUNT=y"
           fi
 
       - name: 集成 Droidspaces 支持
@@ -1239,8 +1388,87 @@ jobs:
             rm -f fs/unicode/*.rej
           fi
 
+      - name: 集成 LZ4KD + SDDC（lz4kds）压缩栈
+        if: inputs.use_lz4kds
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          # 补丁来源：tanxue0118/lz4kds 的 android15-6.6 分支（见 zram/lz4kds/README.md）
+          # 它把 LZ4KD 编解码 + SDDC（相同页 alias / 相似页 delta）接进 zram 自带 zcomp 栈，
+          # 并把默认压缩算法切到 lz4kds；与 use_zram 的 lz4kd/lz4k_oplus 补丁共用 zcomp.c，二者互斥。
+          LZ4KDS_PATCH="$ZZH_PATCHES/zram/lz4kds/0001-zram-lz4kds-ack-6.6.patch"
+
+          lz4kds_skip() {
+            echo "::warning title=LZ4KDS 已跳过::$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "> ⏭️ **LZ4KD + SDDC** 已跳过：$1（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "LZ4KDS_SKIPPED=true" >> "$GITHUB_ENV"
+            exit 0
+          }
+          lz4kds_fail() {
+            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
+              lz4kds_skip "$1"
+            fi
+            echo "::error::$1"
+            exit 1
+          }
+
+          # 补丁只覆盖 ACK common-android15-6.6（ARM64 4KiB 页）；其它版本没有对应基线，直接跳过
+          if [ "${{ inputs.android_version }}" != "android15" ] || [ "${{ inputs.kernel_version }}" != "6.6" ]; then
+            lz4kds_skip "仅支持 android15-6.6（当前 ${{ inputs.android_version }} / ${{ inputs.kernel_version }}）"
+          fi
+
+          [ -f "$LZ4KDS_PATCH" ] || lz4kds_fail "补丁不存在：$LZ4KDS_PATCH"
+
+          # 补丁会新建 drivers/block/zram/sddc/lz4kd/ 目录，patch 不会自动建目录
+          mkdir -p drivers/block/zram/sddc/lz4kd
+
+          # 上游要求在目标基线上一字不差地落地：先 fuzz=0 试打，不匹配就按兼容策略处理
+          if ! patch -p1 -F 0 --dry-run < "$LZ4KDS_PATCH" > /tmp/lz4kds-dryrun.log 2>&1; then
+            tail -20 /tmp/lz4kds-dryrun.log || true
+            lz4kds_fail "补丁与当前内核上下文不匹配（要求 fuzz=0）"
+          fi
+          patch -p1 -F 0 < "$LZ4KDS_PATCH" > /dev/null
+
+          # 兜底：Kconfig 首行不允许出现 UTF-8 BOM（kconfig 会报 unexpected character）
+          if [ "$(head -c 3 drivers/block/zram/Kconfig | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then
+            lz4kds_fail "drivers/block/zram/Kconfig 首行出现 UTF-8 BOM"
+          fi
+
+          # 落地校验：三个接入点必须真的被改写，避免半应用后继续编译
+          grep -q '^config ZRAM_SDDC$' drivers/block/zram/Kconfig || lz4kds_fail "Kconfig 缺少 config ZRAM_SDDC"
+          grep -q 'sddc/zram_sddc_codec\.o' drivers/block/zram/Makefile || lz4kds_fail "Makefile 未接入 sddc 对象"
+          grep -q 'zram_sddc_codec\.h' drivers/block/zram/zcomp.c || lz4kds_fail "zcomp.c 未接入 sddc codec"
+          grep -q 'lz4kds' drivers/block/zram/zcomp.c || lz4kds_fail "zcomp.c 未注册 lz4kds 后端"
+
+          # use_zram 默认开启，但它改写的正是同一个 zcomp.c；冲突时保留 LZ4KDS，跳过它的补丁栈
+          if [ "${{ inputs.use_zram }}" = "true" ]; then
+            echo "::warning title=ZRAM 开关冲突::use_zram 与 use_lz4kds 共用 drivers/block/zram/zcomp.c，不能同时应用；本次已跳过 use_zram 的 lz4kd/lz4k_oplus 补丁栈"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "> ⚠️ 已勾选 use_zram：因 zcomp.c 冲突，本次跳过 use_zram 的 lz4kd/lz4k_oplus 补丁栈，只保留 LZ4KD + SDDC" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "ZRAM_SKIPPED=true" >> "$GITHUB_ENV"
+          fi
+
+          # CONFIG 追加必须发生在「备份基准 defconfig」之后，bazel fragment 才能捕获到。
+          # 保持 ACK 原有的 CONFIG_ZRAM=m（zram.ko 仍按 GKI 模块分发），只新增 SDDC 选项：
+          # bool 选项 depends on ZRAM 在 ZRAM=m 时仍可为 y（同 ACK 的 ZRAM_WRITEBACK=y）。
+          CONFIG_FILE="$DEFCONFIG"
+          append_once() {
+            grep -qxF "$1" "$CONFIG_FILE" || echo "$1" >> "$CONFIG_FILE"
+          }
+          append_once "CONFIG_ZRAM_SDDC=y"
+          append_once "CONFIG_ZRAM_DEF_COMP_LZ4KDS=y"
+
+          echo "LZ4KDS_APPLIED=true" >> "$GITHUB_ENV"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "> ✅ **LZ4KD + SDDC（lz4kds）** 已集成：zram 默认压缩算法切为 lz4kds（ACK android15-6.6 基线）" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: 配置 ZRAM LZ4 补丁栈
-        if: inputs.use_zram
+        if: inputs.use_zram && env.ZRAM_SKIPPED != 'true'
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
           # 6.12 及以上暂无上游 ZRAM 补丁源，直接跳过，避免被当成资源缺失中断构建
@@ -1687,6 +1915,177 @@ jobs:
           echo "::error::Re-Kernel 集成失败"
           exit 1
 
+      - name: 应用 ReKernel-X
+        if: inputs.use_rekernel_x
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          if ( set -e
+            echo "Integrating ReKernel-X..."
+            TMP_RKX=/tmp/rekernel_x
+            rm -rf "$TMP_RKX"
+            git clone --depth 1 https://github.com/myflavor/ReKernel-X.git "$TMP_RKX"
+
+            # 同步 LKM 源码到内核树
+            rm -rf common/drivers/rekernel_x
+            mkdir -p common/drivers/rekernel_x
+            cp -a "$TMP_RKX/LKM-Source/." common/drivers/rekernel_x/
+
+            # 外置模块 (obj-m) 适配为内核内置驱动，并写入版本号
+            RKX_MAKEFILE="common/drivers/rekernel_x/Makefile"
+            sed -i 's/^obj-m += rekernel_x\.o$/obj-$(CONFIG_REKERNEL_X) += rekernel_x.o/' "$RKX_MAKEFILE"
+            RKX_VER=$(git -C "$TMP_RKX" rev-parse --short HEAD)
+            printf 'ccflags-$(CONFIG_REKERNEL_X) += -DRKX_VERSION=\\"git-%s\\"\n' "$RKX_VER" >> "$RKX_MAKEFILE"
+
+            # 上游 LKM 源码未附带 Kconfig，这里补一个
+            printf 'config REKERNEL_X\n\ttristate "Re:Kernel-X (frozen process event bridge)"\n\tdefault n\n\thelp\n\t  Bridge binder/signal/network events of frozen processes to\n\t  userspace via generic netlink. Based on Re:Kernel by Sakion Team.\n' \
+              > common/drivers/rekernel_x/Kconfig
+
+            # 挂载到驱动树
+            if ! grep -qF 'source "drivers/rekernel_x/Kconfig"' common/drivers/Kconfig; then
+              sed -i '/^endmenu$/i source "drivers/rekernel_x/Kconfig"' common/drivers/Kconfig
+            fi
+            if ! grep -qF 'obj-$(CONFIG_REKERNEL_X) += rekernel_x/' common/drivers/Makefile; then
+              echo 'obj-$(CONFIG_REKERNEL_X) += rekernel_x/' >> common/drivers/Makefile
+            fi
+
+            # 配置 defconfig（幂等）并校验落盘
+            grep -q '^CONFIG_REKERNEL_X=y$' "$DEFCONFIG" || echo "CONFIG_REKERNEL_X=y" >> "$DEFCONFIG"
+            grep -q '^CONFIG_REKERNEL_X=y$' "$DEFCONFIG"
+          ); then
+            exit 0
+          fi
+
+          # 集成失败：回滚半成品状态，避免残留引用破坏编译
+          rm -rf common/drivers/rekernel_x
+          sed -i '\|source "drivers/rekernel_x/Kconfig"|d' common/drivers/Kconfig 2>/dev/null || true
+          sed -i '\|obj-$(CONFIG_REKERNEL_X) += rekernel_x/|d' common/drivers/Makefile 2>/dev/null || true
+          sed -i '/^CONFIG_REKERNEL_X=y$/d' "$DEFCONFIG" 2>/dev/null || true
+
+          if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
+            echo "::warning title=ReKernel-X 已跳过::ReKernel-X 集成失败（仓库不可用或源码不适配当前内核），已回滚并跳过该功能"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "> ⏭️ **ReKernel-X** 已自动跳过：集成失败（仓库不可用或源码不适配当前内核），已回滚（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "REKERNEL_X_SKIPPED=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "::error::ReKernel-X 集成失败"
+          exit 1
+
+      - name: 应用 ADIOS I/O 调度器
+        if: inputs.use_adios
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          cat > /tmp/adios_apply.sh <<'ADIOS_EOF'
+          #!/usr/bin/env bash
+          set -e
+          echo "Integrating ADIOS I/O scheduler..."
+          TMP_AD=/tmp/adios_src
+          rm -rf "$TMP_AD"
+          git clone --depth 1 https://github.com/firelzrd/adios.git "$TMP_AD" >/dev/null 2>&1
+
+          # 内核主线版本（6.6 / 6.12 / 6.18 ...）
+          KV=$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} END{print v"."p}' common/Makefile)
+          echo "检测到内核版本: $KV"
+
+          # 备份将被改动的文件，失败时回滚
+          rm -rf /tmp/adios_backup && mkdir -p /tmp/adios_backup
+          cp common/block/Kconfig.iosched common/block/Makefile common/block/elevator.c /tmp/adios_backup/
+          cp "$DEFCONFIG" /tmp/adios_backup/gki_defconfig
+
+          AD_VERSION=""
+          AD_PATCH=""
+          case "$KV" in
+            6.12) AD_PATCH="$TMP_AD/patches/stable/0001-linux6.12.44-ADIOS-3.3.0.patch" ;;
+            6.18) AD_PATCH="$TMP_AD/patches/stable/0001-linux6.18.3-ADIOS-3.3.0.patch" ;;
+            6.6)  AD_PATCH="" ;;
+            *) echo "ADIOS 仅支持 6.6 / 6.12 / 6.18，当前内核为 $KV"; exit 1 ;;
+          esac
+
+          if [ -n "$AD_PATCH" ]; then
+            # 6.12 / 6.18：上游稳定补丁（含 Kconfig、Makefile、elevator 默认调度器钩子）
+            patch -d common -p1 --forward --fuzz=3 < "$AD_PATCH"
+            grep -q '^config MQ_IOSCHED_ADIOS$' common/block/Kconfig.iosched
+            grep -qF 'adios.o' common/block/Makefile
+            grep -q 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS' common/block/elevator.c
+            AD_VERSION=$(sed -n 's/.*define ADIOS_VERSION "\([^"]*\)".*/\1/p' common/block/adios.c | head -1)
+          else
+            # 6.6 无上游补丁：取社区回移的 ADIOS 3.1.6（OnePlus SM8750 6.6 内核树，固定 commit）
+            AD_SRC="https://raw.githubusercontent.com/cctv18/android_kernel_common_oneplus_sm8750/2a4726b11594dd57d0779d2685fad5c81e5ed553/block/adios.c"
+            curl -fsSL "$AD_SRC" -o common/block/adios.c
+            grep -q 'define ADIOS_VERSION "3.1.6"' common/block/adios.c
+            AD_VERSION=3.1.6
+
+            # Kconfig：插到 IOSCHED_BFQ 之前
+            printf 'config MQ_IOSCHED_ADIOS\n\ttristate "Adaptive Deadline I/O scheduler"\n\tdefault m\n\thelp\n\t  The Adaptive Deadline I/O Scheduler (ADIOS) is a multi-queue I/O\n\t  scheduler with learning-based adaptive latency control.\n\nconfig MQ_IOSCHED_DEFAULT_ADIOS\n\tbool "Enable ADIOS I/O scheduler as default MQ I/O scheduler"\n\tdepends on MQ_IOSCHED_ADIOS=y\n\tdefault n\n\thelp\n\t  Enable the ADIOS I/O scheduler as the default scheduler for MQ I/O.\n\n' > /tmp/adios.kconfig
+            awk '/^config IOSCHED_BFQ$/{while((getline l < "/tmp/adios.kconfig")>0) print l} {print}' common/block/Kconfig.iosched > /tmp/adios.kconfig.new
+            mv /tmp/adios.kconfig.new common/block/Kconfig.iosched
+            grep -q '^config MQ_IOSCHED_ADIOS$' common/block/Kconfig.iosched
+
+            # Makefile
+            if ! grep -qF 'CONFIG_MQ_IOSCHED_ADIOS' common/block/Makefile; then
+              sed -i '/CONFIG_MQ_IOSCHED_KYBER)	+= kyber-iosched\.o$/a obj-$(CONFIG_MQ_IOSCHED_ADIOS)	+= adios.o' common/block/Makefile
+            fi
+            grep -qF 'CONFIG_MQ_IOSCHED_ADIOS' common/block/Makefile
+
+            # elevator.c：把 mq-deadline 默认选择包进 #ifdef
+            if ! grep -q 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS' common/block/elevator.c; then
+              python3 - <<'PYEOF'
+          import pathlib
+          p = pathlib.Path("common/block/elevator.c")
+          s = p.read_text()
+          old = ("\tif (q->nr_hw_queues != 1 &&\n"
+                 "\t    !blk_mq_is_shared_tags(q->tag_set->flags))\n"
+                 "\t\treturn NULL;\n\n"
+                 "\treturn elevator_find_get(q, \"mq-deadline\");\n")
+          new = ("#ifdef CONFIG_MQ_IOSCHED_DEFAULT_ADIOS\n"
+                 "\treturn elevator_find_get(q, \"adios\");\n"
+                 "#else\n"
+                 "\tif (q->nr_hw_queues != 1 &&\n"
+                 "\t    !blk_mq_is_shared_tags(q->tag_set->flags))\n"
+                 "\t\treturn NULL;\n\n"
+                 "\treturn elevator_find_get(q, \"mq-deadline\");\n"
+                 "#endif\n")
+          assert s.count(old) == 1, "elevator_get_default 上下文匹配失败"
+          p.write_text(s.replace(old, new))
+          PYEOF
+            fi
+            grep -q 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS' common/block/elevator.c
+          fi
+
+          # defconfig（幂等）
+          grep -q '^CONFIG_MQ_IOSCHED_ADIOS=y$' "$DEFCONFIG" || echo 'CONFIG_MQ_IOSCHED_ADIOS=y' >> "$DEFCONFIG"
+          grep -q '^CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y$' "$DEFCONFIG" || echo 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y' >> "$DEFCONFIG"
+          grep -q '^CONFIG_MQ_IOSCHED_ADIOS=y$' "$DEFCONFIG"
+          grep -q '^CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y$' "$DEFCONFIG"
+          echo "ADIOS_VERSION=$AD_VERSION" >> "$GITHUB_ENV"
+          echo "ADIOS 集成完成（v$AD_VERSION）"
+          ADIOS_EOF
+          if bash /tmp/adios_apply.sh; then
+            exit 0
+          fi
+
+          # 集成失败：回滚半成品状态，避免残留引用破坏编译
+          rm -f common/block/adios.c
+          rm -f common/block/*.rej common/block/*.orig
+          cp /tmp/adios_backup/Kconfig.iosched common/block/Kconfig.iosched 2>/dev/null || true
+          cp /tmp/adios_backup/Makefile common/block/Makefile 2>/dev/null || true
+          cp /tmp/adios_backup/elevator.c common/block/elevator.c 2>/dev/null || true
+          cp /tmp/adios_backup/gki_defconfig "$DEFCONFIG" 2>/dev/null || true
+
+          if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
+            echo "::warning title=ADIOS 已跳过::ADIOS 集成失败（补丁不适配当前内核或内核版本不受支持），已回滚并跳过该功能"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "> ⏭️ **ADIOS** 已自动跳过：集成失败（补丁不适配当前内核或内核版本不受支持），已回滚（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "ADIOS_SKIPPED=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "::error::ADIOS 集成失败"
+          exit 1
+
       - name: 配置内核选项
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
@@ -2127,6 +2526,57 @@ jobs:
             done
           fi
 
+      - name: 打包 NoMount-Suite 中文 WebUI 配套模块
+        if: inputs.use_nomount_suite && env.NOMOUNT_SUITE_SKIPPED != 'true'
+        run: |
+          set -euo pipefail
+          NMS_DIR="/tmp/NoMount-Suite-ch"
+          WORK="$GITHUB_WORKSPACE/nomount-suite-build"
+          [ -d "$NMS_DIR" ] || git clone --depth 1 https://github.com/bitterest/NoMount-Suite-ch "$NMS_DIR"
+          rm -rf "$WORK"; mkdir -p "$WORK/module"
+
+          pkg_fail() {
+            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
+              echo "::warning title=NoMount-Suite 模块未生成::$1"
+              echo "NOMOUNT_SUITE_PKG_MISSING=true" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::error::$1"
+            exit 1
+          }
+
+          VER="$(grep '^version=' "$NMS_DIR/module/module.prop" | head -1 | cut -d= -f2)"
+          ZIP_URL="$(python3 -c "import json;print(json.load(open('$NMS_DIR/update.json'))['zipUrl'])")"
+          echo "上游模块包: $ZIP_URL (版本 $VER)"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$WORK/upstream.zip" "$ZIP_URL" \
+            || pkg_fail "下载上游模块包失败: $ZIP_URL"
+          unzip -q "$WORK/upstream.zip" -d "$WORK/module" || pkg_fail "解包上游模块包失败"
+          [ -f "$WORK/module/module.prop" ] || pkg_fail "上游模块包内缺少 module.prop"
+
+          # 只替换 WebUI 与模块元数据:引擎二进制沿用上游发布包(CI 已编好),
+          # 这样内核构建不必再装 Rust/NDK 交叉编译链。
+          rm -rf "$WORK/module/webroot"
+          cp -a "$NMS_DIR/module/webroot" "$WORK/module/webroot"
+          cp "$NMS_DIR/module/module.prop" "$WORK/module/module.prop"
+          [ ! -f "$NMS_DIR/module/update.json" ] || cp "$NMS_DIR/module/update.json" "$WORK/module/update.json"
+
+          # 改了 webroot/module.prop 就必须重算清单,否则 customize.sh 的
+          # sha256sum -c 检出不一致会直接 abort 安装(上游包自带该清单)。
+          ( cd "$WORK/module" \
+            && find . -type f ! -path './META-INF/*' ! -name 'nomount.sha256sums' -print0 \
+               | sort -z | xargs -0 sha256sum \
+               | sed 's/^\([0-9a-f]\{64\}\) \*/\1  /' > nomount.sha256sums )
+          if grep -q '^[0-9a-f]\{64\} \*' "$WORK/module/nomount.sha256sums"; then
+            echo "::error::nomount.sha256sums 出现二进制模式(<hash> *path),Android 校验会失败"
+            exit 1
+          fi
+          echo "校验清单已重算: $(wc -l < "$WORK/module/nomount.sha256sums") 个文件"
+
+          OUT="$GITHUB_WORKSPACE/00_NoMount-Module-${VER}-ch.zip"
+          ( cd "$WORK/module" && zip -r -X -q "$OUT" . -x '.*' )
+          [ -s "$OUT" ] || pkg_fail "模块包生成失败"
+          echo "已生成 $OUT ($(du -h "$OUT" | cut -f1))"
+
       - name: 上传 AnyKernel3 刷入包
         if: inputs.artifact_upload_mode != '上传全部'
         uses: actions/upload-artifact@v6
@@ -2145,6 +2595,15 @@ jobs:
             *AnyKernel3.zip
             *.img
           compression-level: 9
+
+      - name: 上传 NoMount-Suite 中文 WebUI 配套模块
+        if: inputs.use_nomount_suite && env.NOMOUNT_SUITE_SKIPPED != 'true' && env.NOMOUNT_SUITE_PKG_MISSING != 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.AK3_NAME }}-NoMount-Suite-WebUI
+          path: 00_NoMount-Module-*-ch.zip
+          if-no-files-found: error
+          compression-level: 0
 
       - name: 上传补丁冲突文件
         if: always() && env.REJ_COUNT > 0

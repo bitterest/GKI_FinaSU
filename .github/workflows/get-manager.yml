@@ -40,6 +40,16 @@ on:
         required: false
         type: boolean
         default: false
+      use_rekernel_x:
+        description: "启用 ReKernel-X 内核事件桥（与 Re-Kernel 互斥）"
+        required: false
+        type: boolean
+        default: false
+      use_adios:
+        description: "集成 ADIOS I/O 调度器并设为默认 MQ 调度器（仅 6.6/6.12/6.18）"
+        required: false
+        type: boolean
+        default: false
       use_kpm:
         required: false
         type: boolean
@@ -953,6 +963,9 @@ jobs:
             echo "| BBG 基带保护 | $(flag "${{ inputs.use_bbg }}") |"
             echo "| 网络增强 | $(flag "${{ inputs.use_net_enhance }}") |"
             echo "| Re-Kernel 驱动 | $(flag "${{ inputs.use_rekernel }}") |"
+            echo "| ReKernel-X 事件桥 | $(flag "${{ inputs.use_rekernel_x }}") |"
+            echo "| ADIOS I/O 调度器 | $(flag "${{ inputs.use_adios }}") |"
+            echo "| ADIOS I/O 调度器 | $(flag "${{ inputs.use_adios }}") |"
             echo "| KPM | $KPM_ROW |"
             echo "| NoMount 元模块 | $(flag "${{ inputs.use_nomount }}") |"
             echo "| \`CVE-2026-43499\` 修复 | $(flag "${{ inputs.cve_2026_43499_patch }}") |"
